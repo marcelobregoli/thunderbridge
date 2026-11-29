@@ -3,7 +3,28 @@
 
 # Local session & runtime state (contains encrypted credentials and per-account data)
 sessions.json
+sessions.json.*
 uidmap.json
+uidmap.json.*
+
+# Local secrets, credentials, and account data
+.env
+.env.*
+!.env.example
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.key
+*.p12
+*.pfx
+credentials/
+secrets/
+.cache/
+cache/
+logs/
+tmp/
+temp/
 
 # Self-signed TLS material
 *.der

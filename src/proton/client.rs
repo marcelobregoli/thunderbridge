@@ -12,9 +12,9 @@
 
 use std::sync::Mutex;
 
-use reqwest::{header, Client as HttpClient, RequestBuilder};
-use serde::de::DeserializeOwned;
+use reqwest::{Client as HttpClient, RequestBuilder, header};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use zeroize::Zeroize;
 
@@ -23,8 +23,7 @@ use super::auth::Auth;
 pub const API_BASE: &str = "https://mail.proton.me/api";
 pub const APP_VERSION: &str = "Other";
 pub const API_VERSION: &str = "3";
-const USER_AGENT: &str =
-    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
 
 /// Human-verification headers to attach to a request on resubmission.
 #[derive(Clone)]
@@ -95,9 +94,15 @@ struct AuthState {
 
 impl Drop for AuthState {
     fn drop(&mut self) {
-        if let Some(value) = &mut self.uid { value.zeroize(); }
-        if let Some(value) = &mut self.access_token { value.zeroize(); }
-        if let Some(value) = &mut self.refresh_token { value.zeroize(); }
+        if let Some(value) = &mut self.uid {
+            value.zeroize();
+        }
+        if let Some(value) = &mut self.access_token {
+            value.zeroize();
+        }
+        if let Some(value) = &mut self.refresh_token {
+            value.zeroize();
+        }
     }
 }
 
@@ -258,9 +263,8 @@ impl Client {
     async fn send_raw(&self, rb: RequestBuilder) -> Result<Value, ApiError> {
         let resp = rb.send().await?;
         let text = resp.text().await?;
-        serde_json::from_str(&text).map_err(|e| {
-            ApiError::Other(format!("invalid JSON response from Proton API: {e}"))
-        })
+        serde_json::from_str(&text)
+            .map_err(|e| ApiError::Other(format!("invalid JSON response from Proton API: {e}")))
     }
 
     /// Renews the access token via the stored refresh token. Serialized by `refresh_lock`;
@@ -270,7 +274,11 @@ impl Client {
 
         let (cur_token, uid, refresh) = {
             let a = self.auth.lock().unwrap();
-            (a.access_token.clone(), a.uid.clone(), a.refresh_token.clone())
+            (
+                a.access_token.clone(),
+                a.uid.clone(),
+                a.refresh_token.clone(),
+            )
         };
         // Someone else refreshed between our 401 and acquiring the lock — just retry.
         if cur_token != stale {

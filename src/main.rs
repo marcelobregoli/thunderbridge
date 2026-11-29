@@ -5,6 +5,8 @@
 //! prints the bridge password to enter into Thunderbird.
 
 mod imap;
+mod platform_fs;
+mod platform_secrets;
 mod proton;
 mod session;
 mod smtp;
@@ -109,7 +111,8 @@ async fn main() {
     }
 }
 
-/// Writes and enables the systemd user service.
+/// Writes and enables the systemd user service on Linux.
+#[cfg(target_os = "linux")]
 fn cmd_install_service(username: &str, tls: bool) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let dirs =
@@ -142,11 +145,17 @@ fn cmd_install_service(username: &str, tls: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn cmd_install_service(_username: &str, _tls: bool) -> anyhow::Result<()> {
+    anyhow::bail!("automatic service installation is not implemented on this platform yet")
+}
+
 /// Trusts the self-signed TLS certificate in every local Thunderbird profile.
 ///
 /// Thunderbird's account-setup wizard rejects a self-signed cert outright ("Can't find
 /// a server") instead of offering the security-exception dialog, so the reliable fix is
 /// to import the cert into each profile's NSS store (`cert9.db`) with CA+peer SSL trust.
+#[cfg(target_os = "linux")]
 fn cmd_trust_thunderbird() -> anyhow::Result<()> {
     if !certutil_available() {
         anyhow::bail!(
@@ -194,6 +203,13 @@ fn cmd_trust_thunderbird() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn cmd_trust_thunderbird() -> anyhow::Result<()> {
+    anyhow::bail!(
+        "automatic Thunderbird certificate import is not implemented on this platform yet; use `export-cert` and import it manually"
+    )
+}
+
 /// Writes a PEM copy of the self-signed certificate for trusting in other mail clients.
 fn cmd_export_cert(out: Option<String>) -> anyhow::Result<()> {
     let der_path = tls::cert_der_path()?;
@@ -212,6 +228,7 @@ fn cmd_export_cert(out: Option<String>) -> anyhow::Result<()> {
 }
 
 /// Whether the NSS `certutil` binary is available on PATH.
+#[cfg(target_os = "linux")]
 fn certutil_available() -> bool {
     std::process::Command::new("certutil")
         .arg("-H")
@@ -220,6 +237,7 @@ fn certutil_available() -> bool {
 }
 
 /// Best-effort check for a running Thunderbird (via `pgrep`); false if `pgrep` is absent.
+#[cfg(target_os = "linux")]
 fn thunderbird_running() -> bool {
     std::process::Command::new("pgrep")
         .args(["-x", "thunderbird"])
@@ -230,6 +248,7 @@ fn thunderbird_running() -> bool {
 
 /// Finds Thunderbird profile directories (any dir containing `prefs.js`) across the
 /// standard and Flatpak locations.
+#[cfg(target_os = "linux")]
 fn thunderbird_profiles() -> Vec<std::path::PathBuf> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     if let Some(dirs) = directories::BaseDirs::new() {

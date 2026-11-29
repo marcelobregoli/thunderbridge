@@ -17,6 +17,7 @@ clap = { version = "4.6.6", features = ["derive"] }
 directories = "6.0.0"
 getrandom = "0.3"
 hex = "0.4.3"
+keyring = "4.2.0"
 mail-parser = "0.11.6"
 open = "5.4.1"
 proton-srp = { version = "0.9.0", default-features = false, registry = "proton" }
@@ -26,6 +27,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rpassword = "7.5.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+sha2 = "0.11.0"
+subtle = "2.6.1"
 thiserror = "2.0.20"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "logging", "tls12"] }
