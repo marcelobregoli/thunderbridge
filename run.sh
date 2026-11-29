@@ -10,8 +10,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-BIN=./target/release/thunderbridge
-./build.sh
+BIN="$HOME/.local/bin/thunderbridge"
+if [[ ! -x "$BIN" ]]; then
+  ./build.sh
+fi
 
 if [[ "${1:-}" == "auth" ]]; then
   USER="${2:-}"

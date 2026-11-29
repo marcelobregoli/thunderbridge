@@ -37,3 +37,10 @@ fi
 
 echo "[thunderbridge] Building with Go $GO_VERSION and locked Rust dependencies..."
 cargo build --release --locked
+
+# Install atomically outside the source/build tree, then discard all compiler output.
+install -d "$HOME/.local/bin"
+install -m 0755 target/release/thunderbridge "$HOME/.local/bin/thunderbridge.new"
+mv -f "$HOME/.local/bin/thunderbridge.new" "$HOME/.local/bin/thunderbridge"
+cargo clean
+echo "[thunderbridge] Installed $HOME/.local/bin/thunderbridge; removed generated build artifacts."

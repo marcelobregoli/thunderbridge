@@ -34,3 +34,9 @@ zeroize = "1.9.0"
 
 [patch.proton]
 gopenpgp-sys = { path = "vendor/gopenpgp-sys" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

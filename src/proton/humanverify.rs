@@ -106,7 +106,7 @@ async fn captcha_flow(hv_token: &str) -> Result<HvHeaders, ApiError> {
     println!(
         "\n   Opening Proton's CAPTCHA page. The challenge token is hidden from terminal output."
     );
-    if let Err(e) = open::that(url.as_str()) {
+    if let Err(e) = open::that_detached(url.as_str()) {
         println!("   (could not open automatically: {e} — open the URL manually)");
     }
     println!();

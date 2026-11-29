@@ -5,7 +5,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [[ ! -x ./target/release/thunderbridge ]]; then
+# Route Proton verification URLs through the isolated Brave profile that has
+# the reviewed Violentmonkey callback script installed.
+export PATH="$HOME/.local/share/proton-bridge-bin:$PATH"
+
+BIN="$HOME/.local/bin/thunderbridge"
+if [[ ! -x "$BIN" ]]; then
   ./build.sh
 fi
 if ! command -v wl-copy >/dev/null 2>&1; then
@@ -22,7 +27,7 @@ if [[ -z "$username" ]]; then
   exit 1
 fi
 
-./target/release/thunderbridge auth "$username" 2>&1 | awk '
+"$BIN" auth "$username" 2>&1 | awk '
   /Bridge password/ {
     print
     if (getline > 0) {

@@ -108,7 +108,7 @@ installed libclang and resource headers automatically.
 
 ```sh
 ./build.sh
-# binary: target/release/thunderbridge
+# installed binary: ~/.local/bin/thunderbridge (build artifacts are cleaned automatically)
 ```
 
 
@@ -116,7 +116,7 @@ installed libclang and resource headers automatically.
 
 ### Quick start (`run.sh`)
 
-A helper script wraps the two common steps (build + auth, build + serve over TLS):
+A helper script wraps the two common steps (auth, serve over TLS). It builds only if the installed binary is missing:
 
 ```sh
 ./run.sh auth <proton-username>    # first time: log in, copies bridge password to clipboard
@@ -212,7 +212,7 @@ trust the certificate *before* adding the account:
 
 ```sh
 # quit Thunderbird completely first, then:
-./target/release/thunderbridge trust-thunderbird
+$HOME/.local/bin/thunderbridge trust-thunderbird
 ```
 
 This imports the bridge's self-signed certificate into every Thunderbird profile's NSS
@@ -223,7 +223,7 @@ NSS `certutil` tool (Arch: `nss`, Debian/Ubuntu: `libnss3-tools`, Fedora: `nss-t
 
 Now start Thunderbird and run the connection test — it succeeds without a warning.
 
-> Other clients (mutt, Evolution, ...): `./target/release/thunderbridge export-cert` writes a PEM copy of
+> Other clients (mutt, Evolution, ...): `$HOME/.local/bin/thunderbridge export-cert` writes a PEM copy of
 > the certificate to import as trusted in that client instead.
 
 For troubleshooting only, the plain (non-TLS) ports are `1143` / `1025` with
@@ -254,11 +254,10 @@ systemctl --user enable --now thunderbridge
 ```
 
 The service runs the **installed** binary (e.g. `~/.local/bin/thunderbridge`), not
-`target/release`. After rebuilding, refresh it so the service picks up your changes:
+`target/release`. After changing source code, rebuild and refresh the service so it picks up your changes:
 
 ```sh
 ./build.sh
-cp -f target/release/thunderbridge ~/.local/bin/thunderbridge
 systemctl --user restart thunderbridge
 ```
 
