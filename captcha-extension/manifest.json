@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Thunderbridge Proton CAPTCHA Capture",
+  "version": "1.0.0",
+  "description": "One-time, local delivery of a manually solved Proton CAPTCHA token to the Oracle Thunderbridge callback.",
+  "permissions": [],
+  "host_permissions": ["https://verify.proton.me/*", "http://127.0.0.1:8722/*"],
+  "content_scripts": [
+    {"matches":["https://verify.proton.me/*"],"js":["isolated.js"],"run_at":"document_start","world":"ISOLATED"},
+    {"matches":["https://verify.proton.me/*"],"js":["page.js"],"run_at":"document_start","world":"MAIN"}
+  ],
+  "background": {"service_worker":"worker.js"}
+}
