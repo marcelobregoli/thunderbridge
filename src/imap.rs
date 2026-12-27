@@ -39,15 +39,34 @@ struct CachedFolder {
 
 /// Plain TCP IMAP listener.
 pub async fn serve(username: String, port: u16) -> anyhow::Result<()> {
-    accept_loop(username, port, None).await
+    accept_loop(username, port, None, false).await
+}
+
+/// Plain IMAP listener that rejects mailbox mutations.
+pub async fn serve_read_only(username: String, port: u16) -> anyhow::Result<()> {
+    accept_loop(username, port, None, true).await
 }
 
 /// TLS (implicit) IMAP listener.
 pub async fn serve_tls(username: String, port: u16, acceptor: TlsAcceptor) -> anyhow::Result<()> {
-    accept_loop(username, port, Some(acceptor)).await
+    accept_loop(username, port, Some(acceptor), false).await
 }
 
-async fn accept_loop(username: String, port: u16, tls: Option<TlsAcceptor>) -> anyhow::Result<()> {
+/// TLS IMAP listener that rejects mailbox mutations.
+pub async fn serve_tls_read_only(
+    username: String,
+    port: u16,
+    acceptor: TlsAcceptor,
+) -> anyhow::Result<()> {
+    accept_loop(username, port, Some(acceptor), true).await
+}
+
+async fn accept_loop(
+    username: String,
+    port: u16,
+    tls: Option<TlsAcceptor>,
+    read_only: bool,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     eprintln!(
         "IMAP{}: listening on 127.0.0.1:{port} (user: {username})",
@@ -66,13 +85,13 @@ async fn accept_loop(username: String, port: u16, tls: Option<TlsAcceptor>) -> a
         tokio::spawn(async move {
             let res = match tls {
                 Some(acc) => match acc.accept(tcp).await {
-                    Ok(s) => handle_conn(s, &username, shared).await,
+                    Ok(s) => handle_conn(s, &username, shared, read_only).await,
                     Err(e) => {
                         eprintln!("IMAP [{peer}] TLS handshake: {e}");
                         return;
                     }
                 },
-                None => handle_conn(tcp, &username, shared).await,
+                None => handle_conn(tcp, &username, shared, read_only).await,
             };
             match res {
                 Ok(()) => eprintln!("IMAP [{peer}] connection closed by client"),
@@ -235,6 +254,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
     stream: S,
     username: &str,
     shared: SharedSession,
+    read_only: bool,
 ) -> anyhow::Result<()> {
     let (r, w) = split(stream);
     let mut c = Conn {
@@ -346,15 +366,22 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                         c.send("* 0 RECENT\r\n").await?;
                         c.send("* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)\r\n")
                             .await?;
-                        c.send("* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] limited\r\n")
+                        if read_only {
+                            c.send("* OK [PERMANENTFLAGS ()] mailbox is read-only\r\n")
+                                .await?;
+                        } else {
+                            c.send(
+                                "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] limited\r\n",
+                            )
                             .await?;
+                        }
                         c.send(&format!("* OK [UIDVALIDITY {uidvalidity}] uids\r\n"))
                             .await?;
                         c.send(&format!("* OK [UIDNEXT {uidnext}] next\r\n"))
                             .await?;
                         c.send(&format!("* OK [UNSEEN {}] first unseen\r\n", unseen))
                             .await?;
-                        let access = if eff_cmd == "EXAMINE" {
+                        let access = if read_only || eff_cmd == "EXAMINE" {
                             "READ-ONLY"
                         } else {
                             "READ-WRITE"
@@ -428,6 +455,13 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 eprintln!("IMAP -> FETCH OK: {n} messages returned");
             }
             "STORE" => {
+                if read_only {
+                    c.send(&format!(
+                        "{tag} NO [READ-ONLY] mailbox mutations are disabled\r\n"
+                    ))
+                    .await?;
+                    continue;
+                }
                 if let (Some(s), Some(label)) = (session.as_ref(), selected_label.as_ref()) {
                     handle_store(&mut c, s, &mut mailbox, label, eff_args, is_uid).await?;
                 }
@@ -912,4 +946,55 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+
+    #[tokio::test]
+    async fn read_only_listener_rejects_store_without_opening_a_session() {
+        let (client, server) = duplex(4096);
+        let shared = Arc::new(SharedState {
+            session: tokio::sync::Mutex::new(None),
+            folder_locks: std::sync::Mutex::new(HashMap::new()),
+        });
+        let task = tokio::spawn(handle_conn(server, "test-user", shared, true));
+        let mut client = BufReader::new(client);
+        let mut line = String::new();
+
+        client.read_line(&mut line).await.expect("read greeting");
+        assert!(line.contains("IMAP4rev1 ready"));
+        client
+            .get_mut()
+            .write_all(b"A1 STORE 1 +FLAGS (\\Seen)\r\n")
+            .await
+            .expect("send STORE");
+        line.clear();
+        client
+            .read_line(&mut line)
+            .await
+            .expect("read STORE response");
+        assert!(
+            line.contains("NO [READ-ONLY]"),
+            "unexpected response: {line}"
+        );
+
+        client
+            .get_mut()
+            .write_all(b"A2 LOGOUT\r\n")
+            .await
+            .expect("send LOGOUT");
+        line.clear();
+        client.read_line(&mut line).await.expect("read BYE");
+        line.clear();
+        client
+            .read_line(&mut line)
+            .await
+            .expect("read LOGOUT completion");
+        task.await
+            .expect("listener task")
+            .expect("clean listener exit");
+    }
 }
