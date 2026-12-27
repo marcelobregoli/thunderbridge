@@ -1,5 +1,5 @@
 //! Minimal SMTP sending server (127.0.0.1:1025). Receives a message from Thunderbird,
-//! opens the session with the bridge password, and sends it through Proton.
+//! opens the session with the Proton account password, and sends it through Proton.
 
 use std::sync::Arc;
 
@@ -173,7 +173,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin + Send>(
     Ok(())
 }
 
-/// Runs the AUTH LOGIN / PLAIN flow; returns the bridge password.
+/// Runs the AUTH LOGIN / PLAIN flow; returns the Proton account password.
 async fn smtp_auth<S: AsyncRead + AsyncWrite + Unpin + Send>(
     c: &mut Conn<S>,
     line: &str,
@@ -252,7 +252,7 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     #[tokio::test]
-    async fn smtp_auth_plain_extracts_bridge_password() {
+    async fn smtp_auth_plain_extracts_client_password() {
         let (_client, server) = duplex(1024);
         let (reader, writer) = split(server);
         let mut conn = Conn {
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn smtp_auth_login_extracts_bridge_password() {
+    async fn smtp_auth_login_extracts_client_password() {
         let (mut client, server) = duplex(1024);
         let (reader, writer) = split(server);
         let mut conn = Conn {

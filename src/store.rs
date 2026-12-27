@@ -1,9 +1,8 @@
 //! On-disk AEAD-encrypted session store.
 //!
-//! Per-user session data (UID, tokens, passwords, key salts) is serialized to JSON and
-//! encrypted with a random 32-byte key using XChaCha20-Poly1305. The base64 of that key
-//! is handed to the user as the **bridge password**; the disk holds only the encrypted
-//! data, never the key.
+//! Per-user session data is serialized to JSON and encrypted with XChaCha20-Poly1305.
+//! New v2 envelopes derive the key from the Proton login password using Argon2id and
+//! store a random salt; legacy v1 random-key envelopes remain supported.
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,6 +10,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -21,6 +21,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::proton::auth::Auth;
 
 const NONCE_LEN: usize = 24;
+const SALT_LEN: usize = 16;
+const V2_PREFIX: &str = "v2:";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -30,10 +32,12 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("invalid bridge password")]
+    #[error("invalid client password")]
     BadPassword,
-    #[error("decryption error (wrong bridge password?)")]
+    #[error("decryption error (wrong client password?)")]
     Decrypt,
+    #[error("password key derivation failed")]
+    Kdf,
     #[error("user not found: {0}")]
     NotFound(String),
 }
@@ -109,80 +113,121 @@ fn write_all(map: &HashMap<String, String>) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Encrypts the session with the given 32-byte key and writes it to disk.
-fn store_blob(username: &str, session: &CachedSession, key: &[u8; 32]) -> Result<(), StoreError> {
+/// Derive a session-encryption key from the Proton login password.
+fn derive_key(password: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; 32]>, StoreError> {
+    let params = Params::new(19 * 1024, 2, 1, Some(32)).map_err(|_| StoreError::Kdf)?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(password.as_bytes(), salt, &mut *key)
+        .map_err(|_| StoreError::Kdf)?;
+    Ok(key)
+}
+
+/// Encrypt and persist a session as a v1 legacy or v2 password-derived envelope.
+fn store_blob(
+    username: &str,
+    session: &CachedSession,
+    key: &[u8; 32],
+    salt: Option<&[u8; SALT_LEN]>,
+) -> Result<(), StoreError> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce_bytes).map_err(|_| StoreError::Decrypt)?;
-
     let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| StoreError::BadPassword)?;
     let nonce = XNonce::try_from(&nonce_bytes[..]).map_err(|_| StoreError::Decrypt)?;
-
     let plaintext = Zeroizing::new(serde_json::to_vec(session)?);
     let ciphertext = cipher
         .encrypt(&nonce, plaintext.as_slice())
         .map_err(|_| StoreError::Decrypt)?;
-
     let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
     blob.extend_from_slice(&nonce_bytes);
     blob.extend_from_slice(&ciphertext);
-
+    let encoded = match salt {
+        Some(salt) => format!("{V2_PREFIX}{}:{}", B64.encode(salt), B64.encode(&blob)),
+        None => B64.encode(&blob),
+    };
     let mut map = read_all()?;
-    map.insert(username.to_string(), B64.encode(&blob));
+    map.insert(username.to_string(), encoded);
     write_all(&map)
 }
 
-/// Encrypts the session with a new random key, saves it, and returns the base64 bridge password.
-pub fn encrypt_and_save(username: &str, session: &CachedSession) -> Result<String, StoreError> {
-    let key = Zeroizing::new({
-        let mut key = [0u8; 32];
-        getrandom::fill(&mut key).map_err(|_| StoreError::Decrypt)?;
-        key
-    });
-    store_blob(username, session, &key)?;
-    Ok(B64.encode(&*key))
-}
-
-/// Re-saves with the existing bridge password (for refresh-token rotation).
-#[allow(dead_code)] // used by serve
-pub fn save_with_password(
-    username: &str,
-    session: &CachedSession,
-    bridge_password: &str,
-) -> Result<(), StoreError> {
-    let kb = Zeroizing::new(
-        B64.decode(bridge_password.trim())
-            .map_err(|_| StoreError::BadPassword)?,
-    );
-    if kb.len() != 32 {
-        return Err(StoreError::BadPassword);
+/// Decode both formats. Legacy v1 sessions retain their generated base64 key.
+fn decode_envelope(
+    value: &str,
+    client_password: &str,
+) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>, Option<[u8; SALT_LEN]>), StoreError> {
+    if let Some(rest) = value.strip_prefix(V2_PREFIX) {
+        let (salt_b64, blob_b64) = rest.split_once(':').ok_or(StoreError::Decrypt)?;
+        let salt_vec = B64.decode(salt_b64).map_err(|_| StoreError::Decrypt)?;
+        let salt: [u8; SALT_LEN] = salt_vec.try_into().map_err(|_| StoreError::Decrypt)?;
+        let key = derive_key(client_password, &salt)?;
+        let blob = B64.decode(blob_b64).map_err(|_| StoreError::Decrypt)?;
+        return Ok((key, blob, Some(salt)));
     }
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&kb);
-    store_blob(username, session, &key)
-}
-
-/// Decrypts a user's session with the bridge password.
-#[allow(dead_code)] // used by serve
-pub fn load(username: &str, bridge_password: &str) -> Result<CachedSession, StoreError> {
     let key_bytes = Zeroizing::new(
-        B64.decode(bridge_password.trim())
+        B64.decode(client_password.trim())
             .map_err(|_| StoreError::BadPassword)?,
     );
     if key_bytes.len() != 32 {
         return Err(StoreError::BadPassword);
     }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&key_bytes);
+    let blob = B64.decode(value).map_err(|_| StoreError::Decrypt)?;
+    Ok((key, blob, None))
+}
 
+/// New sessions are sealed with a key derived from the actual Proton login password.
+pub fn encrypt_and_save_with_password(
+    username: &str,
+    session: &CachedSession,
+    proton_password: &str,
+) -> Result<(), StoreError> {
+    let mut salt = [0u8; SALT_LEN];
+    getrandom::fill(&mut salt).map_err(|_| StoreError::Decrypt)?;
+    let key = derive_key(proton_password, &salt)?;
+    store_blob(username, session, &key, Some(&salt))
+}
+
+/// Legacy v1 writer retained solely to test backward compatibility.
+#[cfg(test)]
+fn encrypt_and_save_legacy(username: &str, session: &CachedSession) -> Result<String, StoreError> {
+    let key = Zeroizing::new({
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).map_err(|_| StoreError::Decrypt)?;
+        key
+    });
+    store_blob(username, session, &key, None)?;
+    Ok(B64.encode(&*key))
+}
+
+/// Persist rotated tokens without changing the envelope format or password.
+#[allow(dead_code)]
+pub fn save_with_password(
+    username: &str,
+    session: &CachedSession,
+    client_password: &str,
+) -> Result<(), StoreError> {
     let map = read_all()?;
-    let blob_b64 = map
+    let existing = map
         .get(username)
         .ok_or_else(|| StoreError::NotFound(username.to_string()))?;
-    let blob = B64.decode(blob_b64).map_err(|_| StoreError::Decrypt)?;
+    let (key, _, salt) = decode_envelope(existing, client_password)?;
+    store_blob(username, session, &key, salt.as_ref())
+}
+
+/// Decrypt either a new Proton-password v2 session or a legacy v1 session.
+#[allow(dead_code)]
+pub fn load(username: &str, client_password: &str) -> Result<CachedSession, StoreError> {
+    let map = read_all()?;
+    let encoded = map
+        .get(username)
+        .ok_or_else(|| StoreError::NotFound(username.to_string()))?;
+    let (key, blob, _) = decode_envelope(encoded, client_password)?;
     if blob.len() <= NONCE_LEN {
         return Err(StoreError::Decrypt);
     }
-
-    let cipher =
-        XChaCha20Poly1305::new_from_slice(&key_bytes).map_err(|_| StoreError::BadPassword)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&*key).map_err(|_| StoreError::BadPassword)?;
     let nonce = XNonce::try_from(&blob[..NONCE_LEN]).map_err(|_| StoreError::Decrypt)?;
     let plaintext = Zeroizing::new(
         cipher
@@ -250,8 +295,9 @@ mod tests {
             mailbox_password: "mailbox-secret-should-not-appear".to_string(),
             key_salts: serde_json::json!({"key": "salt"}),
         };
-        let bridge_password =
-            Zeroizing::new(encrypt_and_save("test-user", &session).expect("save session"));
+        let bridge_password = Zeroizing::new(
+            encrypt_and_save_legacy("test-user", &session).expect("save legacy session"),
+        );
 
         let config_dir = root.join("thunderbridge");
         let session_file = config_dir.join("sessions.json");
@@ -292,6 +338,22 @@ mod tests {
         assert!(load("test-user", "incorrect-bridge-password").is_err());
 
         drop(loaded);
+        let proton_password = "synthetic-proton-password";
+        encrypt_and_save_with_password("v2-user", &session, proton_password)
+            .expect("save v2 session");
+        let v2_disk = fs::read_to_string(&session_file).expect("read v2 session file");
+        assert!(v2_disk.contains("v2:"));
+        assert!(!v2_disk.contains(proton_password));
+        let mut v2_loaded = load("v2-user", proton_password).expect("load with Proton password");
+        assert_eq!(v2_loaded.uid, "test-uid");
+        assert!(load("v2-user", "incorrect-proton-password").is_err());
+        v2_loaded.refresh_token = "rotated-refresh-token".into();
+        save_with_password("v2-user", &v2_loaded, proton_password).expect("persist rotated token");
+        let rotated = load("v2-user", proton_password).expect("load after token rotation");
+        assert_eq!(rotated.refresh_token, "rotated-refresh-token");
+        assert!(load("v2-user", "wrong-password").is_err());
+        drop(rotated);
+        drop(v2_loaded);
         drop(session);
         drop(bridge_password);
         fs::remove_dir_all(&root).expect("remove temporary session store");

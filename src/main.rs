@@ -2,7 +2,7 @@
 //!
 //! The `auth` command logs in via SRP, clears the `9001` human-verification wall with
 //! a CAPTCHA (browser) or an email/sms code, stores the session encrypted on disk, and
-//! prints the bridge password to enter into Thunderbird.
+//! stores the session for Thunderbird to authenticate with the Proton account password.
 
 mod agent_pass_provider;
 mod credential_provider;
@@ -15,7 +15,6 @@ mod tls;
 mod uidmap;
 
 use std::time::Duration;
-use std::{io::Write, process::Stdio};
 use zeroize::Zeroizing;
 
 use clap::{Parser, Subcommand};
@@ -36,7 +35,7 @@ enum Command {
     Auth {
         /// ProtonMail username (the part before @ in the email).
         username: String,
-        /// Store the generated bridge password in Agent Pass instead of displaying it.
+        /// Legacy compatibility flag; no separate bridge password is generated.
         #[arg(long)]
         store_bridge_password: bool,
     },
@@ -320,15 +319,6 @@ async fn run_serve(
 }
 
 async fn cmd_auth(username: &str, store_bridge_password: bool) -> anyhow::Result<()> {
-    if store_bridge_password
-        && store::list_usernames()?
-            .iter()
-            .any(|saved| saved == username)
-    {
-        anyhow::bail!(
-            "a session already exists for this account; refusing to replace it in Agent Pass mode"
-        );
-    }
     let mut client = Client::new()?;
     use credential_provider::{
         CanonicalAccount, Credential, CredentialProvider, OneShotScope, Purpose,
@@ -408,121 +398,23 @@ async fn cmd_auth(username: &str, store_bridge_password: bool) -> anyhow::Result
         Err(e) => eprintln!("warning: could not fetch key salts ({e}); will retry later"),
     }
 
-    let bridge_password = Zeroizing::new(store::encrypt_and_save(username, &session)?);
+    store::encrypt_and_save_with_password(username, &session, password.expose_secret())?;
 
-    if store_bridge_password {
-        if let Err(error) = store_bridge_password_in_agent_pass(username, bridge_password.as_str())
-        {
-            match store::remove(username) {
-                Ok(true) => return Err(error),
-                Ok(false) => anyhow::bail!(
-                    "Agent Pass storage failed and the new session was not found for rollback: {error}"
-                ),
-                Err(rollback_error) => anyhow::bail!(
-                    "Agent Pass storage failed ({error}); session rollback also failed ({rollback_error})"
-                ),
-            }
-        }
-        println!("\n  Bridge password stored in Agent Pass; its value was not displayed.");
-    } else {
-        println!("\n  Bridge password (enter this in Thunderbird, NOT your real Proton password):");
-        println!("      {}", bridge_password.as_str());
-    }
     println!("\n✓ Login successful. Session saved encrypted.");
     println!("\n  Thunderbird settings (when started with ./run.sh <username>):");
-    println!("      IMAP  127.0.0.1:1993   SSL/TLS   user: {username}   password: bridge password");
-    println!("      SMTP  127.0.0.1:1465   SSL/TLS   user: {username}   password: bridge password");
+    println!(
+        "      IMAP  127.0.0.1:1993   SSL/TLS   user: {username}   password: Proton account password"
+    );
+    println!(
+        "      SMTP  127.0.0.1:1465   SSL/TLS   user: {username}   password: Proton account password"
+    );
+    println!("      Enter the same Proton password used for account sign-in.");
     if store_bridge_password {
         println!(
-            "      Use the locally stored Agent Pass bridge password; never use your Proton login password."
+            "      Note: --store-bridge-password is accepted for compatibility; no bridge password is generated."
         );
-    } else {
-        println!("      Use the bridge password above, never your Proton login password.");
     }
     Ok(())
-}
-
-#[derive(serde::Serialize)]
-struct AgentPassBridgePayload<'a> {
-    username: &'a str,
-    password: &'a str,
-    url: &'static str,
-    notes: &'static str,
-}
-
-fn bridge_agent_pass_label(username: &str) -> anyhow::Result<String> {
-    if username.is_empty()
-        || username.len() > 64
-        || !username
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
-    {
-        anyhow::bail!("invalid Proton username for Agent Pass label")
-    }
-    Ok(format!("proton/bridge/{username}"))
-}
-
-/// Stores only the locally generated Thunderbird bridge password. Proton login
-/// credentials remain on the existing interactive terminal authentication path.
-/// The secret payload is sent to Agent Pass over stdin, never argv or environment.
-fn store_bridge_password_in_agent_pass(username: &str, password: &str) -> anyhow::Result<()> {
-    let label = bridge_agent_pass_label(username)?;
-    let payload = Zeroizing::new(serde_json::to_vec(&AgentPassBridgePayload {
-        username,
-        password,
-        url: "imaps://127.0.0.1:1996",
-        notes: "Thunderbridge generated per-account bridge credential; never use as the Proton login password.",
-    })?);
-
-    let mut child = std::process::Command::new(std::env::var_os("AGENT_PASS_BIN").unwrap_or_else(|| "agent-pass".into()))
-        .arg("add")
-        .arg(&label)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Agent Pass stdin was unavailable"))?;
-    stdin.write_all(payload.as_slice())?;
-    drop(stdin);
-
-    let status = child.wait()?;
-    if !status.success() {
-        anyhow::bail!(
-            "Agent Pass rejected the bridge credential; existing entries were not overwritten"
-        );
-    }
-    println!("  Stored encrypted credential: {label}");
-    Ok(())
-}
-
-#[cfg(test)]
-mod agent_pass_bridge_tests {
-    use super::bridge_agent_pass_label;
-
-    #[test]
-    fn bridge_labels_are_account_scoped_without_a_fixed_account_allowlist() {
-        assert_eq!(
-            bridge_agent_pass_label("test-user").unwrap(),
-            "proton/bridge/test-user"
-        );
-        assert_eq!(
-            bridge_agent_pass_label("second-user").unwrap(),
-            "proton/bridge/second-user"
-        );
-        assert_eq!(
-            bridge_agent_pass_label("third-user").unwrap(),
-            "proton/bridge/third-user"
-        );
-        assert_eq!(
-            bridge_agent_pass_label("another-proton-user").unwrap(),
-            "proton/bridge/another-proton-user"
-        );
-        assert!(bridge_agent_pass_label("../outside").is_err());
-        assert!(bridge_agent_pass_label("").is_err());
-    }
 }
 
 fn cmd_status() -> anyhow::Result<()> {

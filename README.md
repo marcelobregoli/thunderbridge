@@ -1,11 +1,10 @@
 # thunderbridge
 
-> **Security status — 24 November 2026:** The updated Rust dependency graph has
-> zero cargo-audit advisories; the Proton Go crypto dependencies pass
-> govulncheck with no reachable vulnerabilities. Six security tests pass,
-> covering OpenPGP, SRP signature verification, encrypted session storage, and
-> SMTP authentication parsing. The fork remains experimental until a controlled
-> Proton Free account login and end-to-end mailbox/send test are completed.
+> **Validation status — 27 December 2026:** The Rust test suite passes (12 tests), including
+> encrypted-session storage, Proton-password-derived client authentication, legacy
+> session compatibility, IMAP read-only behavior, SMTP authentication parsing and
+> OpenPGP/SRP checks. A live Proton account login and end-to-end mailbox/send test are
+> still required; this project remains experimental.
 
 A small, self-hosted bridge that exposes a **ProtonMail** account to any standard mail
 client (Thunderbird, mutt, Evolution, ...) over local **IMAP** and **SMTP**. It speaks
@@ -13,6 +12,8 @@ the ProtonMail web API, performs the SRP login (including 2FA and the human-veri
 CAPTCHA), unlocks your PGP keys locally with Proton's Go-backed GopenPGP implementation,
 and presents your mailbox as an ordinary
 IMAP/SMTP server bound to `127.0.0.1`.
+
+**Project case study:** https://marcelo-bregoli.pages.dev/projects/thunderbridge
 
 Written in Rust. No telemetry or third-party bridge service: the local bridge connects
 directly to Proton's API. Your ProtonMail password is not intentionally persisted in
@@ -47,8 +48,8 @@ raw ciphertext.
   |         |                   |   unlocks the PGP keyring
   |    proton/ (API client)     |
   |         |                   |
-  |    store.rs (encrypted)     |   on-disk session, sealed with the
-  +---------|-------------------+   bridge password
+  |    store.rs (encrypted)     |   on-disk session, sealed with an
+  +---------|-------------------+   Argon2id-derived key
             |  HTTPS/TLS
             v
      mail.proton.me/api
@@ -60,9 +61,9 @@ raw ciphertext.
 |-------------------|----------------|
 | `main.rs`         | CLI (clap): `auth`, `status`, `logout`, `imap`, `smtp`, `serve`, `install-service`, `trust-thunderbird`, `export-cert`. |
 | `session.rs`      | Opens a stored session: refresh access token, load key-salts, unlock the PGP keyring. Shared by the IMAP and SMTP servers. |
-| `store.rs`        | On-disk session store. Session data is serialized to JSON and sealed with XChaCha20-Poly1305; the random key is handed to the user as the *bridge password* and never stored. |
+| `store.rs`        | On-disk session store. Session data is serialized to JSON and sealed with XChaCha20-Poly1305; new sessions use an Argon2id key derived from the Proton login password and a per-session salt; legacy sessions remain readable. |
 | `imap.rs`         | Hand-written IMAP4rev1 server. Lists all folders, fetches every message in a folder, serves ENVELOPE/BODY (PGP-decrypted), keeps persistent UIDs, and reflects `\Seen` back to Proton. |
-| `smtp.rs`         | Minimal SMTP server. Accepts a message from the client, authenticates with the bridge password, and hands the raw MIME to the send pipeline. |
+| `smtp.rs`         | Minimal SMTP server. Accepts a message from the client, authenticates with the Proton account password, and hands the raw MIME to the send pipeline. |
 | `uidmap.rs`       | Persistent Proton-message-ID to IMAP-UID mapping (per folder), so clients do not re-download messages across reconnects. |
 | `tls.rs`          | Self-signed certificate generation/loading and the `TlsAcceptor` used by the optional TLS listeners. |
 | `proton/`         | ProtonMail API client (see below). |
@@ -119,17 +120,14 @@ installed libclang and resource headers automatically.
 A helper script wraps the two common steps (auth, serve over TLS). It builds only if the installed binary is missing:
 
 ```sh
-./run.sh auth <proton-username>    # first time: log in, copies bridge password to clipboard
+./run.sh auth <proton-username>    # first time: log in, saves an encrypted session
 ./run.sh <proton-username>         # then: start IMAP+SMTP with TLS enabled
 ```
 
 What it does:
 
-- `./run.sh auth <user>` — builds, then runs auth-local.sh to authenticate locally and copy the bridge password to the clipboard.
-- `./auth-local.sh [user]` — prompts for the username locally if omitted, uses no-echo password/OTP prompts, and copies the generated bridge password to the Wayland clipboard without displaying it. Requires wl-clipboard.
-  You are prompted for your Proton password and, if needed, solve the CAPTCHA in the
-  browser (see [CAPTCHA userscript](#captcha-userscript)). On success the **bridge
-  password** is copied to the Wayland clipboard without being displayed; paste it into Thunderbird.
+- `./run.sh auth <user>` — builds, then runs auth-local.sh to authenticate locally; it does not copy or display the password.
+- `./auth-local.sh [user]` — prompts for the username locally if omitted and uses no-echo password/OTP prompts. Nothing is copied to the clipboard. You are prompted for your Proton password and, if needed, solve the CAPTCHA in the browser (see [CAPTCHA userscript](#captcha-userscript)). After login, enter that same Proton password in Thunderbird.
 - `./run.sh <user>` — builds, then runs `thunderbridge serve <user> --tls` and prints the
   host/port/security values to enter in Thunderbird.
 
@@ -149,8 +147,7 @@ thunderbridge auth <proton-username>
 You are asked for your ProtonMail password (and TOTP if 2FA is enabled). If Proton asks
 for human verification, solve the CAPTCHA in the browser window that opens; with the
 reviewed userscript installed (see below) the token is delivered automatically. On
-success a **bridge password** is printed. This is what you give your mail client, not your real
-Proton password.
+success, the session is saved encrypted. Use the same Proton sign-in password in Thunderbird.
 
 ### 2. Run the bridge
 
@@ -168,7 +165,7 @@ thunderbridge serve <proton-username> --tls    # TLS-only: IMAP 1993, SMTP 1465
 | Connection security | None (plain ports) or SSL/TLS (TLS ports) |
 | Authentication      | Normal password                           |
 | Username            | your Proton address                       |
-| Password            | the bridge password from step 1           |
+| Password            | your Proton account sign-in password           |
 
 On the plain ports the client warns about an unencrypted connection; this is loopback
 traffic that never leaves the machine. Use `--tls` to avoid the warning (you trust the
@@ -201,7 +198,7 @@ up.
 | Authentication method | Normal password       |
 | Username              | your Proton address   |
 
-The password for both is the **bridge password**, not your Proton password.
+The password for both is your **Proton account sign-in password**.
 
 ##### Trust the certificate first (important)
 
@@ -285,14 +282,12 @@ independent of Proton and is not endorsed or supported by Proton AG.
 - IMAP, SMTP and the CAPTCHA callback bind to `127.0.0.1` only.
 - The configuration directory is owner-only (`0700`); the encrypted session file,
   UID metadata and TLS private key are owner-only (`0600`).
-- Session JSON is encrypted with XChaCha20-Poly1305; its random key is the bridge
-  password and is not stored alongside the ciphertext.
+- New session JSON uses XChaCha20-Poly1305 with an Argon2id-derived key and a random per-session salt. Legacy v1 bridge-password envelopes remain readable.
 - Temporary serialized session plaintext buffers are zeroized after encryption/decryption.
 - Traffic to Proton uses HTTPS/TLS. PGP decryption happens locally in memory.
 - These hardening measures do not constitute an independent security audit. Treat this
   third-party bridge as experimental and do not rely on it as your only mail archive.
-- Treat the bridge password like a password: anyone who has it, with access to your
-  machine, can read your mail.
+- The Proton login password is also the local IMAP/SMTP client password. Changing it requires running auth again to reseal the session.
 
 ## Dependencies of note
 

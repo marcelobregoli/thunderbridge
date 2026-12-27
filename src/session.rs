@@ -2,31 +2,31 @@
 //! rotation -> fetch user/addresses/key-salts -> unlock the PGP keyring.
 //! The IMAP/SMTP servers use this to obtain a ready-to-use Proton context.
 
+use crate::proton::Client;
 use crate::proton::crypto::Keyring;
 use crate::proton::mail::Address;
-use crate::proton::Client;
 use crate::store::{self, CachedSession};
 use zeroize::{Zeroize, Zeroizing};
 
-#[allow(dead_code)] // cached/bridge_password kept for future reuse
+#[allow(dead_code)] // cached/client_password kept for future reuse
 pub struct Session {
     pub client: Client,
     pub keyring: Keyring,
     pub addresses: Vec<Address>,
     pub cached: CachedSession,
-    pub bridge_password: String,
+    pub client_password: String,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.bridge_password.zeroize();
+        self.client_password.zeroize();
     }
 }
 
 impl Session {
-    /// Opens the stored session with the bridge password and makes it mail-ready.
-    pub async fn open(username: &str, bridge_password: &str) -> anyhow::Result<Session> {
-        let mut cached = store::load(username, bridge_password)?;
+    /// Opens the stored session with the Proton client password and makes it mail-ready.
+    pub async fn open(username: &str, client_password: &str) -> anyhow::Result<Session> {
+        let mut cached = store::load(username, client_password)?;
 
         let mut client = Client::new()?;
 
@@ -40,12 +40,12 @@ impl Session {
         if !auth.refresh_token.is_empty() {
             cached.refresh_token = auth.refresh_token.clone();
         }
-        store::save_with_password(username, &cached, bridge_password)?;
+        store::save_with_password(username, &cached, client_password)?;
 
         // Persist rotated tokens whenever the transport auto-refreshes mid-session, so the
         // on-disk refresh token (single-use) never falls behind the in-memory one.
         let persist_user = username.to_string();
-        let persist_pw = Zeroizing::new(bridge_password.to_string());
+        let persist_pw = Zeroizing::new(client_password.to_string());
         client.set_persist(move |uid, access, refresh| {
             if let Ok(mut c) = store::load(&persist_user, &persist_pw) {
                 c.uid = uid.to_string();
@@ -72,7 +72,7 @@ impl Session {
             keyring,
             addresses,
             cached,
-            bridge_password: bridge_password.to_string(),
+            client_password: client_password.to_string(),
         })
     }
 }

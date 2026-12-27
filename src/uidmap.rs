@@ -45,14 +45,20 @@ impl UidStore {
 
     pub fn save(&self) {
         if let Some(p) = path()
-            && let Ok(s) = serde_json::to_string(self) {
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .write(true).create(true).truncate(true).mode(0o600).open(&p) {
-                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-                    let _ = file.write_all(s.as_bytes());
-                    let _ = file.sync_all();
-                }
+            && let Ok(s) = serde_json::to_string(self)
+        {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&p)
+            {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                let _ = file.write_all(s.as_bytes());
+                let _ = file.sync_all();
             }
+        }
     }
 
     /// Returns a folder's UIDVALIDITY (deterministically assigned on first call).

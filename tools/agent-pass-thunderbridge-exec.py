@@ -2,7 +2,7 @@
 """Validate one Agent Pass entry and pass credentials to Thunderbridge over fd 3.
 
 Run only as Agent Pass's child:
-  agent-pass run <label> -- thunderbridge-agent-pass-exec auth <user> --store-bridge-password
+  agent-pass run <label> -- thunderbridge-agent-pass-exec auth <user>
 
 The wrapper execs Thunderbridge in-place. Agent Pass secret environment variables
 are not inherited by Thunderbridge; the only secret handoff is an anonymous pipe.
@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 THUNDERBRIDGE = os.environ.get("THUNDERBRIDGE_BIN") or "/usr/local/bin/thunderbridge"
 def main(argv: list[str]) -> int:
-    if len(argv) != 3 or argv[0] != "auth" or argv[2] != "--store-bridge-password":
+    if len(argv) not in (2, 3) or argv[0] != "auth" or (len(argv) == 3 and argv[2] != "--store-bridge-password"):
         print("AUTH_ABORTED: only the scoped Proton auth command is permitted.", file=sys.stderr)
         return 64
 

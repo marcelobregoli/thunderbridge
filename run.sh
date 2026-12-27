@@ -36,7 +36,7 @@ cat <<EOF2
 [thunderbridge] Starting TLS-only local servers:
   IMAP: 127.0.0.1:1993 (SSL/TLS)
   SMTP: 127.0.0.1:1465 (SSL/TLS)
-  Password: the BRIDGE PASSWORD copied to clipboard by auth-local.sh, not your Proton password.
+  Password: your Proton account sign-in password.
 Stop with Ctrl+C.
 EOF2
 

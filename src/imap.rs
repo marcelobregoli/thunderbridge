@@ -1,7 +1,7 @@
 //! Thunderbird-compatible IMAP server (reading + flag sync).
 //!
 //! Plain TCP on localhost (127.0.0.1:1143). LOGIN opens the stored session with the
-//! bridge password. All system + custom folders are listed; SELECT fetches ALL of a
+//! Proton account password. All system + custom folders are listed; SELECT fetches ALL of a
 //! folder's messages; UIDs are persistent (uidmap.json). FETCH serves
 //! metadata/ENVELOPE/body (PGP-decrypted); STORE \Seen reflects read/unread back to Proton.
 
@@ -102,7 +102,7 @@ async fn accept_loop(
 }
 
 /// Returns the one shared authenticated session, opening it on the first successful login.
-/// The bridge password is validated on every call (a cheap decrypt of the stored session)
+/// The Proton account password is validated on every call (a cheap decrypt of the stored session)
 /// so a wrong password is still rejected even when a session is already cached. Holding the
 /// lock across `Session::open` also serializes concurrent first-logins to a single open.
 async fn get_or_open_session(
@@ -270,7 +270,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let mut uidmap = UidStore::load();
 
     while let Some(raw_line) = c.read_line().await? {
-        // IMAP LOGIN carries the bridge password in this command line.
+        // IMAP LOGIN carries the Proton account password in this command line.
         let line = Zeroizing::new(raw_line);
         let (tag, rest) = split_tag(line.as_str());
         if tag.is_empty() {
