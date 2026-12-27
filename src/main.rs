@@ -4,6 +4,8 @@
 //! a CAPTCHA (browser) or an email/sms code, stores the session encrypted on disk, and
 //! prints the bridge password to enter into Thunderbird.
 
+mod agent_pass_provider;
+mod credential_provider;
 mod imap;
 mod proton;
 mod session;
@@ -12,6 +14,8 @@ mod store;
 mod tls;
 mod uidmap;
 
+use std::time::Duration;
+use std::{io::Write, process::Stdio};
 use zeroize::Zeroizing;
 
 use clap::{Parser, Subcommand};
@@ -32,6 +36,9 @@ enum Command {
     Auth {
         /// ProtonMail username (the part before @ in the email).
         username: String,
+        /// Store the generated bridge password in Agent Pass instead of displaying it.
+        #[arg(long)]
+        store_bridge_password: bool,
     },
     /// List saved sessions.
     Status,
@@ -59,6 +66,9 @@ enum Command {
         /// Also open TLS (self-signed) ports.
         #[arg(long)]
         tls: bool,
+        /// Expose IMAP only and reject all STORE flag mutations.
+        #[arg(long)]
+        read_only: bool,
         #[arg(long, default_value_t = 1993)]
         imaps_port: u16,
         #[arg(long, default_value_t = 1465)]
@@ -82,11 +92,14 @@ enum Command {
     },
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Auth { username } => cmd_auth(&username).await,
+        Command::Auth {
+            username,
+            store_bridge_password,
+        } => cmd_auth(&username, store_bridge_password).await,
         Command::Status => cmd_status(),
         Command::Logout { username } => cmd_logout(&username),
         Command::Imap { username, port } => imap::serve(username, port).await,
@@ -96,9 +109,15 @@ async fn main() {
             imap_port,
             smtp_port,
             tls,
+            read_only,
             imaps_port,
             smtps_port,
-        } => run_serve(username, imap_port, smtp_port, tls, imaps_port, smtps_port).await,
+        } => {
+            run_serve(
+                username, imap_port, smtp_port, tls, read_only, imaps_port, smtps_port,
+            )
+            .await
+        }
         Command::InstallService { username, tls } => cmd_install_service(&username, tls),
         Command::TrustThunderbird => cmd_trust_thunderbird(),
         Command::ExportCert { out } => cmd_export_cert(out),
@@ -259,6 +278,7 @@ async fn run_serve(
     imap_port: u16,
     smtp_port: u16,
     tls: bool,
+    read_only: bool,
     imaps_port: u16,
     smtps_port: u16,
 ) -> anyhow::Result<()> {
@@ -266,18 +286,26 @@ async fn run_serve(
     if tls {
         // TLS mode must not also expose the plaintext IMAP/SMTP listeners.
         let acceptor = tls::acceptor()?;
-        {
+        if read_only {
+            let (u, acc) = (username.clone(), acceptor.clone());
+            tasks.push(tokio::spawn(async move {
+                imap::serve_tls_read_only(u, imaps_port, acc).await
+            }));
+        } else {
             let (u, acc) = (username.clone(), acceptor.clone());
             tasks.push(tokio::spawn(async move {
                 imap::serve_tls(u, imaps_port, acc).await
             }));
-        }
-        {
             let (u, acc) = (username.clone(), acceptor.clone());
             tasks.push(tokio::spawn(async move {
                 smtp::serve_tls(u, smtps_port, acc).await
             }));
         }
+    } else if read_only {
+        let u = username.clone();
+        tasks.push(tokio::spawn(async move {
+            imap::serve_read_only(u, imap_port).await
+        }));
     } else {
         let u = username.clone();
         tasks.push(tokio::spawn(async move { imap::serve(u, imap_port).await }));
@@ -291,13 +319,40 @@ async fn run_serve(
     Ok(())
 }
 
-async fn cmd_auth(username: &str) -> anyhow::Result<()> {
+async fn cmd_auth(username: &str, store_bridge_password: bool) -> anyhow::Result<()> {
+    if store_bridge_password
+        && store::list_usernames()?
+            .iter()
+            .any(|saved| saved == username)
+    {
+        anyhow::bail!(
+            "a session already exists for this account; refusing to replace it in Agent Pass mode"
+        );
+    }
     let mut client = Client::new()?;
+    use credential_provider::{
+        CanonicalAccount, Credential, CredentialProvider, OneShotScope, Purpose,
+    };
 
-    let password = Zeroizing::new(rpassword::prompt_password("Password: ")?);
+    let account = CanonicalAccount::parse(username)?;
+    let mut provider = agent_pass_provider::AgentPassPipeProvider::new(&account)?;
+    let password = match provider.request(
+        &account,
+        Purpose::ProtonLoginPassword,
+        OneShotScope::issue(
+            &account,
+            Purpose::ProtonLoginPassword,
+            Duration::from_secs(300),
+        )?,
+    )? {
+        Credential::ProtonLoginPassword(secret) => secret,
+        _ => anyhow::bail!("credential provider returned the wrong purpose"),
+    };
 
     // Prepare the SRP proof.
-    let prepared = client.prepare_auth(username, password.as_str()).await?;
+    let prepared = client
+        .prepare_auth(username, password.expose_secret())
+        .await?;
 
     // Send /auth; on 9001, resolve human-verification and retry once.
     let auth = match client.submit_auth(&prepared, None).await {
@@ -314,21 +369,40 @@ async fn cmd_auth(username: &str) -> anyhow::Result<()> {
         if auth.two_factor.totp != 1 {
             anyhow::bail!("only TOTP 2FA is supported");
         }
-        let code = Zeroizing::new(rpassword::prompt_password("2FA TOTP code: ")?);
-        client.auth_totp(code.as_str()).await?;
+        let code = match provider.request(
+            &account,
+            Purpose::Totp,
+            OneShotScope::issue(&account, Purpose::Totp, Duration::from_secs(300))?,
+        )? {
+            Credential::Totp(secret) => secret,
+            _ => anyhow::bail!("credential provider returned the wrong purpose"),
+        };
+        client.auth_totp(code.expose_secret()).await?;
     }
 
     // Mailbox password: the login password in single-password mode, asked separately
     // in two-password mode.
     let mailbox_password = if auth.password_mode == 1 {
-        password.to_string()
+        Zeroizing::new(password.expose_secret().to_owned())
     } else {
-        rpassword::prompt_password("Mailbox password: ")?
+        match provider.request(
+            &account,
+            Purpose::MailboxPassword,
+            OneShotScope::issue(&account, Purpose::MailboxPassword, Duration::from_secs(300))?,
+        )? {
+            Credential::MailboxPassword(secret) => {
+                Zeroizing::new(secret.expose_secret().to_owned())
+            }
+            _ => anyhow::bail!("credential provider returned the wrong purpose"),
+        }
     };
 
     // Fetch the key salts (needed to unlock keys later); if it fails, still save the session.
-    let mut session =
-        store::CachedSession::from_auth(&auth, password.to_string(), mailbox_password);
+    let mut session = store::CachedSession::from_auth(
+        &auth,
+        password.expose_secret().to_owned(),
+        mailbox_password.to_string(),
+    );
     match client.get_json::<serde_json::Value>("/keys/salts").await {
         Ok(v) => session.key_salts = v,
         Err(e) => eprintln!("warning: could not fetch key salts ({e}); will retry later"),
@@ -336,14 +410,119 @@ async fn cmd_auth(username: &str) -> anyhow::Result<()> {
 
     let bridge_password = Zeroizing::new(store::encrypt_and_save(username, &session)?);
 
+    if store_bridge_password {
+        if let Err(error) = store_bridge_password_in_agent_pass(username, bridge_password.as_str())
+        {
+            match store::remove(username) {
+                Ok(true) => return Err(error),
+                Ok(false) => anyhow::bail!(
+                    "Agent Pass storage failed and the new session was not found for rollback: {error}"
+                ),
+                Err(rollback_error) => anyhow::bail!(
+                    "Agent Pass storage failed ({error}); session rollback also failed ({rollback_error})"
+                ),
+            }
+        }
+        println!("\n  Bridge password stored in Agent Pass; its value was not displayed.");
+    } else {
+        println!("\n  Bridge password (enter this in Thunderbird, NOT your real Proton password):");
+        println!("      {}", bridge_password.as_str());
+    }
     println!("\n✓ Login successful. Session saved encrypted.");
-    println!("\n  Bridge password (enter this in Thunderbird, NOT your real Proton password):");
-    println!("      {}", bridge_password.as_str());
     println!("\n  Thunderbird settings (when started with ./run.sh <username>):");
     println!("      IMAP  127.0.0.1:1993   SSL/TLS   user: {username}   password: bridge password");
     println!("      SMTP  127.0.0.1:1465   SSL/TLS   user: {username}   password: bridge password");
-    println!("      Use the bridge password above, never your Proton password.");
+    if store_bridge_password {
+        println!(
+            "      Use the locally stored Agent Pass bridge password; never use your Proton login password."
+        );
+    } else {
+        println!("      Use the bridge password above, never your Proton login password.");
+    }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct AgentPassBridgePayload<'a> {
+    username: &'a str,
+    password: &'a str,
+    url: &'static str,
+    notes: &'static str,
+}
+
+fn bridge_agent_pass_label(username: &str) -> anyhow::Result<String> {
+    if username.is_empty()
+        || username.len() > 64
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+    {
+        anyhow::bail!("invalid Proton username for Agent Pass label")
+    }
+    Ok(format!("proton/bridge/{username}"))
+}
+
+/// Stores only the locally generated Thunderbird bridge password. Proton login
+/// credentials remain on the existing interactive terminal authentication path.
+/// The secret payload is sent to Agent Pass over stdin, never argv or environment.
+fn store_bridge_password_in_agent_pass(username: &str, password: &str) -> anyhow::Result<()> {
+    let label = bridge_agent_pass_label(username)?;
+    let payload = Zeroizing::new(serde_json::to_vec(&AgentPassBridgePayload {
+        username,
+        password,
+        url: "imaps://127.0.0.1:1996",
+        notes: "Thunderbridge generated per-account bridge credential; never use as the Proton login password.",
+    })?);
+
+    let mut child = std::process::Command::new(std::env::var_os("AGENT_PASS_BIN").unwrap_or_else(|| "agent-pass".into()))
+        .arg("add")
+        .arg(&label)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Agent Pass stdin was unavailable"))?;
+    stdin.write_all(payload.as_slice())?;
+    drop(stdin);
+
+    let status = child.wait()?;
+    if !status.success() {
+        anyhow::bail!(
+            "Agent Pass rejected the bridge credential; existing entries were not overwritten"
+        );
+    }
+    println!("  Stored encrypted credential: {label}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod agent_pass_bridge_tests {
+    use super::bridge_agent_pass_label;
+
+    #[test]
+    fn bridge_labels_are_account_scoped_without_a_fixed_account_allowlist() {
+        assert_eq!(
+            bridge_agent_pass_label("test-user").unwrap(),
+            "proton/bridge/test-user"
+        );
+        assert_eq!(
+            bridge_agent_pass_label("second-user").unwrap(),
+            "proton/bridge/second-user"
+        );
+        assert_eq!(
+            bridge_agent_pass_label("third-user").unwrap(),
+            "proton/bridge/third-user"
+        );
+        assert_eq!(
+            bridge_agent_pass_label("another-proton-user").unwrap(),
+            "proton/bridge/another-proton-user"
+        );
+        assert!(bridge_agent_pass_label("../outside").is_err());
+        assert!(bridge_agent_pass_label("").is_err());
+    }
 }
 
 fn cmd_status() -> anyhow::Result<()> {
