@@ -1,25 +1,33 @@
 # thunderbridge
 
+> **Validation status — 27 December 2026:** The Rust test suite passes (12 tests), including
+> encrypted-session storage, Proton-password-derived client authentication, legacy
+> session compatibility, IMAP read-only behavior, SMTP authentication parsing and
+> OpenPGP/SRP checks. A live Proton account login and end-to-end mailbox/send test are
+> still required; this project remains experimental.
+
 A small, self-hosted bridge that exposes a **ProtonMail** account to any standard mail
 client (Thunderbird, mutt, Evolution, ...) over local **IMAP** and **SMTP**. It speaks
 the ProtonMail web API, performs the SRP login (including 2FA and the human-verification
-CAPTCHA), unlocks your PGP keys locally, and presents your mailbox as an ordinary
-IMAP/SMTP server bound to `127.0.0.1`.
-
+CAPTCHA), unlocks your PGP keys locally with Proton's Go-backed GopenPGP implementation,
+and presents your mailbox as an ordinary
 IMAP/SMTP server bound to `127.0.0.1`.
 
 **Project case study:** https://marcelo-bregoli.pages.dev/projects/thunderbridge
 
-Written in Rust. No telemetry and no third parties: everything runs on your machine, and
-your ProtonMail password is never written to disk in plaintext.
+Written in Rust. No telemetry or third-party bridge service: the local bridge connects
+directly to Proton's API. Your ProtonMail password is not intentionally persisted in
+plaintext.
 
 Not affiliated with or endorsed by Proton AG. Use it with your own account.
 
 ## Why this exists
 
 ProtonMail does not expose plain IMAP/SMTP. The official Proton Bridge requires a paid
-plan; this is an independent, open-source alternative that works with free accounts. It
-translates the standard mail protocols into ProtonMail API calls and performs all PGP
+plan; this is an independent, open-source alternative designed to support free-plan
+accounts through the unofficial Proton web API. Compatibility has not been validated
+against every account state or current Proton challenge flow. It translates standard mail
+protocols into Proton API calls and performs PGP
 encryption/decryption locally, so a normal mail client never sees the Proton API or the
 raw ciphertext.
 
@@ -29,7 +37,7 @@ raw ciphertext.
 
 ```
   Mail client (Thunderbird)
-        |  IMAP 1143 / SMTP 1025  (localhost, plain or TLS)
+        |  IMAPS 1993 / SMTPS 1465  (localhost, TLS only in --tls mode)
         v
   +-----------------------------+
   |         thunderbridge       |
@@ -40,8 +48,8 @@ raw ciphertext.
   |         |                   |   unlocks the PGP keyring
   |    proton/ (API client)     |
   |         |                   |
-  |    store.rs (encrypted)     |   on-disk session, sealed with the
-  +---------|-------------------+   bridge password
+  |    store.rs (encrypted)     |   on-disk session, sealed with an
+  +---------|-------------------+   Argon2id-derived key
             |  HTTPS/TLS
             v
      mail.proton.me/api
@@ -53,9 +61,9 @@ raw ciphertext.
 |-------------------|----------------|
 | `main.rs`         | CLI (clap): `auth`, `status`, `logout`, `imap`, `smtp`, `serve`, `install-service`, `trust-thunderbird`, `export-cert`. |
 | `session.rs`      | Opens a stored session: refresh access token, load key-salts, unlock the PGP keyring. Shared by the IMAP and SMTP servers. |
-| `store.rs`        | On-disk session store. Session data is serialized to JSON and sealed with XChaCha20-Poly1305; the random key is handed to the user as the *bridge password* and never stored. |
+| `store.rs`        | On-disk session store. Session data is serialized to JSON and sealed with XChaCha20-Poly1305; new sessions use an Argon2id key derived from the Proton login password and a per-session salt; legacy sessions remain readable. |
 | `imap.rs`         | Hand-written IMAP4rev1 server. Lists all folders, fetches every message in a folder, serves ENVELOPE/BODY (PGP-decrypted), keeps persistent UIDs, and reflects `\Seen` back to Proton. |
-| `smtp.rs`         | Minimal SMTP server. Accepts a message from the client, authenticates with the bridge password, and hands the raw MIME to the send pipeline. |
+| `smtp.rs`         | Minimal SMTP server. Accepts a message from the client, authenticates with the Proton account password, and hands the raw MIME to the send pipeline. |
 | `uidmap.rs`       | Persistent Proton-message-ID to IMAP-UID mapping (per folder), so clients do not re-download messages across reconnects. |
 | `tls.rs`          | Self-signed certificate generation/loading and the `TlsAcceptor` used by the optional TLS listeners. |
 | `proton/`         | ProtonMail API client (see below). |
@@ -65,20 +73,21 @@ raw ciphertext.
 | Module          | Responsibility |
 |-----------------|----------------|
 | `client.rs`     | HTTP transport (reqwest + rustls). Adds the required app/version headers, decodes the API envelope, and turns a `9001` response into a typed human-verification error. |
-| `auth.rs`       | SRP login flow via `proton-srp`: fetch `/auth/info`, produce the client proof, submit `/auth`, verify the server proof; plus 2FA (TOTP) and refresh-token renewal. |
+| `auth.rs`       | SRP login via Proton proton-srp 0.9: fetch /auth/info, verify the signed modulus through GopenPGP, produce the client proof, submit /auth, verify the server proof; plus 2FA (TOTP) and refresh-token renewal. |
 | `humanverify.rs`| Resolves the `9001` CAPTCHA / email / SMS challenge. For CAPTCHA it opens the verification page and receives the solved token from a userscript over a local port. |
 | `mail.rs`       | Account layer: current user, addresses, PGP key structures, key-salts. |
 | `messages.rs`   | Message listing and single-message fetch; read/unread marking. |
-| `crypto.rs`     | PGP with `rpgp`: unlocks the keyring (user key via bcrypt-derived passphrase, address keys via the encrypted token), decrypts incoming bodies, and builds encrypted+signed bodies for sending. |
+| `crypto.rs`     | Proton GopenPGP backend: unlocks the keyring (user key via bcrypt-derived passphrase, address keys via the encrypted token), decrypts incoming bodies, and builds encrypted+signed bodies plus recipient PKESK packets for sending. |
 | `send.rs`       | Outbound pipeline: parse the client MIME, create a Proton draft, and build one send package per recipient (encrypted PKESK for Proton recipients, cleartext session key for external recipients). |
 
 ### Key technical points
 
-- **Login and CAPTCHA.** Free-account third-party logins hit a `9001` CAPTCHA. The
+- **Login and CAPTCHA.** Free-account third-party logins may trigger a `9001` CAPTCHA. The
   CAPTCHA only renders on Proton's own origin, so it cannot be embedded; the user solves
-  it in the browser and the solved token is captured by a userscript and delivered to
-  `auth` over `127.0.0.1:8722`. There is no automated solving. After the first login the
-  session is renewed with the refresh token, so the CAPTCHA rarely reappears.
+  it in the browser and the optional userscript delivers the solved token through a
+  nonce-protected callback bound to `127.0.0.1:8722`. There is no automated solving.
+  If the callback is unavailable, authentication fails closed. After first login the
+  session is renewed with the refresh token, so the CAPTCHA may not reappear.
 
 - **Key-salts scope.** The `/keys/salts` endpoint requires a short-lived post-login
   "password scope" that a refreshed token does not carry. thunderbridge captures the
@@ -94,28 +103,31 @@ raw ciphertext.
 
 ## Build
 
+Requirements: Rust, **Go 1.26 or newer**, and libclang plus Clang resource
+headers for the GopenPGP C bindings. On Fedora, build.sh discovers the
+installed libclang and resource headers automatically.
+
 ```sh
-cargo build --release
-# binary: target/release/thunderbridge
+./build.sh
+# installed binary: ~/.local/bin/thunderbridge (build artifacts are cleaned automatically)
 ```
+
 
 ## Usage
 
 ### Quick start (`run.sh`)
 
-A helper script wraps the two common steps (build + auth, build + serve over TLS):
+A helper script wraps the two common steps (auth, serve over TLS). It builds only if the installed binary is missing:
 
 ```sh
-./run.sh auth <proton-username>    # first time: log in, prints the bridge password
+./run.sh auth <proton-username>    # first time: log in, saves an encrypted session
 ./run.sh <proton-username>         # then: start IMAP+SMTP with TLS enabled
 ```
 
 What it does:
 
-- `./run.sh auth <user>` — runs `cargo build --release`, then `thunderbridge auth <user>`.
-  You are prompted for your Proton password and, if needed, solve the CAPTCHA in the
-  browser (see [CAPTCHA userscript](#captcha-userscript)). On success it prints the
-  **bridge password** — save it, you enter it in your mail client.
+- `./run.sh auth <user>` — builds, then runs auth-local.sh to authenticate locally; it does not copy or display the password.
+- `./auth-local.sh [user]` — prompts for the username locally if omitted and uses no-echo password/OTP prompts. Nothing is copied to the clipboard. You are prompted for your Proton password and, if needed, solve the CAPTCHA in the browser (see [CAPTCHA userscript](#captcha-userscript)). After login, enter that same Proton password in Thunderbird.
 - `./run.sh <user>` — builds, then runs `thunderbridge serve <user> --tls` and prints the
   host/port/security values to enter in Thunderbird.
 
@@ -134,15 +146,14 @@ thunderbridge auth <proton-username>
 
 You are asked for your ProtonMail password (and TOTP if 2FA is enabled). If Proton asks
 for human verification, solve the CAPTCHA in the browser window that opens; with the
-userscript installed (see below) the token is delivered automatically. On success a
-**bridge password** is printed. This is what you give your mail client, not your real
-Proton password.
+reviewed userscript installed (see below) the token is delivered automatically. On
+success, the session is saved encrypted. Use the same Proton sign-in password in Thunderbird.
 
 ### 2. Run the bridge
 
 ```sh
 thunderbridge serve <proton-username>          # plain: IMAP 1143, SMTP 1025
-thunderbridge serve <proton-username> --tls    # also TLS: IMAPS 1993, SMTPS 1465
+thunderbridge serve <proton-username> --tls    # TLS-only: IMAP 1993, SMTP 1465
 ```
 
 ### 3. Configure the mail client
@@ -154,7 +165,7 @@ thunderbridge serve <proton-username> --tls    # also TLS: IMAPS 1993, SMTPS 146
 | Connection security | None (plain ports) or SSL/TLS (TLS ports) |
 | Authentication      | Normal password                           |
 | Username            | your Proton address                       |
-| Password            | the bridge password from step 1           |
+| Password            | your Proton account sign-in password           |
 
 On the plain ports the client warns about an unencrypted connection; this is loopback
 traffic that never leaves the machine. Use `--tls` to avoid the warning (you trust the
@@ -187,7 +198,7 @@ up.
 | Authentication method | Normal password       |
 | Username              | your Proton address   |
 
-The password for both is the **bridge password**, not your Proton password.
+The password for both is your **Proton account sign-in password**.
 
 ##### Trust the certificate first (important)
 
@@ -198,7 +209,7 @@ trust the certificate *before* adding the account:
 
 ```sh
 # quit Thunderbird completely first, then:
-thunderbridge trust-thunderbird
+$HOME/.local/bin/thunderbridge trust-thunderbird
 ```
 
 This imports the bridge's self-signed certificate into every Thunderbird profile's NSS
@@ -209,11 +220,12 @@ NSS `certutil` tool (Arch: `nss`, Debian/Ubuntu: `libnss3-tools`, Fedora: `nss-t
 
 Now start Thunderbird and run the connection test — it succeeds without a warning.
 
-> Other clients (mutt, Evolution, ...): `thunderbridge export-cert` writes a PEM copy of
+> Other clients (mutt, Evolution, ...): `$HOME/.local/bin/thunderbridge export-cert` writes a PEM copy of
 > the certificate to import as trusted in that client instead.
 
-For the plain (non-TLS) ports use `1143` / `1025` with Connection security **None** — no
-certificate trust needed, since loopback traffic never leaves the machine.
+For troubleshooting only, the plain (non-TLS) ports are `1143` / `1025` with
+Connection security **None**. They are loopback-only, but TLS via `./run.sh` is
+the recommended configuration.
 
 #### Only the Inbox shows up?
 
@@ -239,11 +251,10 @@ systemctl --user enable --now thunderbridge
 ```
 
 The service runs the **installed** binary (e.g. `~/.local/bin/thunderbridge`), not
-`target/release`. After rebuilding, refresh it so the service picks up your changes:
+`target/release`. After changing source code, rebuild and refresh the service so it picks up your changes:
 
 ```sh
-cargo build --release
-cp -f target/release/thunderbridge ~/.local/bin/thunderbridge
+./build.sh
 systemctl --user restart thunderbridge
 ```
 
@@ -251,108 +262,39 @@ Follow the logs with `journalctl --user -u thunderbridge -f`.
 
 ## CAPTCHA userscript
 
-Install `tools/proton-hv-capture.user.js` in a userscript manager (Violentmonkey or
-Tampermonkey). It runs on `verify.proton.me`, captures the solved CAPTCHA token, and
-POSTs it to the running `auth` command, so no copy-paste is needed. It does not solve the
-CAPTCHA; you still solve it yourself.
+If Proton requires a CAPTCHA, the user must solve it manually in Proton's own
+verification page. The optional userscript at
+`tools/proton-hv-capture.user.js` only transfers the resulting token to the
+one-time local callback.
 
-`auth` opens the verification page in your **system default browser**, so the userscript
-manager must be installed and enabled in that browser.
+The callback uses a fresh 192-bit random path for each authentication attempt,
+accepts a maximum 4 KiB body, and listens only on `127.0.0.1:8722`. The userscript
+requires a userscript manager with `GM_xmlhttpRequest` and `unsafeWindow`
+permissions. It does not print or display the CAPTCHA token. If delivery fails,
+stop the authentication attempt and retry; do not paste tokens into random web
+pages, public chats, issue trackers, or shell command arguments.
 
-### Verify the script is running
-
-Open DevTools (F12) → Console on the `verify.proton.me` page. You should see:
-
-```
-[thunderbridge] HV capture active — solve the CAPTCHA, the rest is automatic.
-```
-
-After you solve the CAPTCHA it logs `token captured -> sending to thunderbridge`. If the
-`HV capture active` line is missing, the script is not running (see below).
-
-### Chromium browsers (Chrome, Brave, Edge)
-
-Under Manifest V3, Tampermonkey needs userscripts explicitly allowed or it silently runs
-nothing — and a browser update can reset this. If the `HV capture active` line does not
-appear, in the browser that opened the page:
-
-1. Open the extensions page (`brave://extensions`, `chrome://extensions`, ...).
-2. Enable **Developer mode** (top-right toggle), and/or open **Tampermonkey → Details**
-   and enable **Allow User Scripts** if that toggle is present.
-3. Confirm the extension and the `thunderbridge HV token capture` script are both enabled,
-   then reload `verify.proton.me`.
-
-### Manual fallback (console, no userscript)
-
-If you cannot install a userscript manager, paste this into the DevTools Console on
-`verify.proton.me` **before** solving the CAPTCHA. It captures the solved token, tries to
-POST it to the running `auth` command automatically, and also copies it to the clipboard and
-prints it so you can paste it into the terminal `>` prompt if the auto-POST is blocked:
-
-```js
-(() => {
-  const PORT = 8722, seen = new Set();
-
-  function fromMessage(m) {
-    if (!m) return null;
-    if (typeof m === 'string') { try { m = JSON.parse(m); } catch { return null; } }
-    if (typeof m !== 'object') return null;
-    const token = m.token || (m.payload && m.payload.token) || (m.data && m.data.token);
-    if (!token) return null;
-    const kind = String(m.type || (m.payload && m.payload.type) || '');
-    if (/captcha|human[_-]?verification/i.test(kind)) return token;
-    if (/captcha|human[_-]?verification/i.test(JSON.stringify(m))) return token;
-    return null;
-  }
-
-  function deliver(token) {
-    if (!token || seen.has(token)) return;
-    seen.add(token);
-    console.log('%c[thunderbridge] TOKEN captured:', 'color:#0f0;font-weight:bold');
-    console.log('%c' + token, 'color:#0f0');
-    try { navigator.clipboard.writeText(token); console.log('[thunderbridge] copied to clipboard'); } catch {}
-    try {
-      fetch('http://127.0.0.1:' + PORT + '/token', {
-        method: 'POST', body: token, headers: { 'Content-Type': 'text/plain' }, mode: 'no-cors'
-      }).then(() => console.log('%c[thunderbridge] sent to thunderbridge — back to the terminal.', 'color:#0f0'))
-        .catch(() => console.warn('[thunderbridge] auto-send blocked — paste the token into the terminal.'));
-    } catch { console.warn('[thunderbridge] auto-send blocked — paste the token into the terminal.'); }
-  }
-
-  // 1) Hook the page's window.parent.postMessage call.
-  try {
-    const orig = window.postMessage;
-    if (orig && !orig.__tb) {
-      const hooked = function (m) { const t = fromMessage(m); if (t) deliver(t); return orig.apply(this, arguments); };
-      hooked.__tb = true; window.postMessage = hooked;
-    }
-  } catch {}
-
-  // 2) Also listen for messages delivered to this window (iframe -> parent).
-  window.addEventListener('message', (e) => { const t = fromMessage(e.data); if (t) deliver(t); }, true);
-
-  console.log('%c[thunderbridge] HV capture active — solve the CAPTCHA, the rest is automatic.', 'color:#0f0;font-weight:bold');
-})();
-```
-
-Browsers may block the cross-origin POST to `127.0.0.1` (Chrome/Brave Private Network
-Access); that is fine — the token is on your clipboard and in the console, so paste it into
-the terminal `>` prompt and press Enter. For a setup that always auto-delivers, install the
-userscript above instead.
+Do not install the userscript until you have reviewed its source. The project is
+independent of Proton and is not endorsed or supported by Proton AG.
 
 ## Security notes
 
-- All servers bind to `127.0.0.1` only.
-- The on-disk session (`~/.config/thunderbridge/sessions.json`) is encrypted; the key is
-  the bridge password and is never stored.
-- Traffic to Proton is HTTPS/TLS. PGP decryption happens in memory, locally.
-- Treat the bridge password like a password: anyone who has it, with access to your
-  machine, can read your mail.
+- IMAP, SMTP and the CAPTCHA callback bind to `127.0.0.1` only.
+- The configuration directory is owner-only (`0700`); the encrypted session file,
+  UID metadata and TLS private key are owner-only (`0600`).
+- New session JSON uses XChaCha20-Poly1305 with an Argon2id-derived key and a random per-session salt. Legacy v1 bridge-password envelopes remain readable.
+- Temporary serialized session plaintext buffers are zeroized after encryption/decryption.
+- Traffic to Proton uses HTTPS/TLS. PGP decryption happens locally in memory.
+- These hardening measures do not constitute an independent security audit. Treat this
+  third-party bridge as experimental and do not rely on it as your only mail archive.
+- The Proton login password is also the local IMAP/SMTP client password. Changing it requires running auth again to reseal the session.
 
 ## Dependencies of note
 
-`tokio`, `reqwest` (rustls), `proton-srp` (SRP), `rpgp` (OpenPGP), `chacha20poly1305`
-(session store), `tokio-rustls` + `rcgen` (TLS), `mail-parser`, `clap`.
+`tokio`, `reqwest` (rustls), Proton `proton-srp` 0.9 (SRP),
+Proton `gopenpgp-sys` / GopenPGP (OpenPGP; Go 1.26+),
+`chacha20poly1305` (session store), `tokio-rustls` + `rcgen` (TLS),
+`mail-parser`, and `clap`.
 
 ## License
 

@@ -1,7 +1,7 @@
 //! Thunderbird-compatible IMAP server (reading + flag sync).
 //!
 //! Plain TCP on localhost (127.0.0.1:1143). LOGIN opens the stored session with the
-//! bridge password. All system + custom folders are listed; SELECT fetches ALL of a
+//! Proton account password. All system + custom folders are listed; SELECT fetches ALL of a
 //! folder's messages; UIDs are persistent (uidmap.json). FETCH serves
 //! metadata/ENVELOPE/body (PGP-decrypted); STORE \Seen reflects read/unread back to Proton.
 
@@ -9,13 +9,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split,
+};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use crate::proton::messages::Message;
 use crate::session::Session;
 use crate::uidmap::UidStore;
+use zeroize::Zeroizing;
 
 /// State shared by every connection: the one authenticated session (so a single `Client`
 /// with its serialized refresh chain owns the single-use refresh token — concurrent
@@ -36,18 +39,33 @@ struct CachedFolder {
 
 /// Plain TCP IMAP listener.
 pub async fn serve(username: String, port: u16) -> anyhow::Result<()> {
-    accept_loop(username, port, None).await
+    accept_loop(username, port, None, false).await
+}
+
+/// Plain IMAP listener that rejects mailbox mutations.
+pub async fn serve_read_only(username: String, port: u16) -> anyhow::Result<()> {
+    accept_loop(username, port, None, true).await
 }
 
 /// TLS (implicit) IMAP listener.
 pub async fn serve_tls(username: String, port: u16, acceptor: TlsAcceptor) -> anyhow::Result<()> {
-    accept_loop(username, port, Some(acceptor)).await
+    accept_loop(username, port, Some(acceptor), false).await
+}
+
+/// TLS IMAP listener that rejects mailbox mutations.
+pub async fn serve_tls_read_only(
+    username: String,
+    port: u16,
+    acceptor: TlsAcceptor,
+) -> anyhow::Result<()> {
+    accept_loop(username, port, Some(acceptor), true).await
 }
 
 async fn accept_loop(
     username: String,
     port: u16,
     tls: Option<TlsAcceptor>,
+    read_only: bool,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     eprintln!(
@@ -67,13 +85,13 @@ async fn accept_loop(
         tokio::spawn(async move {
             let res = match tls {
                 Some(acc) => match acc.accept(tcp).await {
-                    Ok(s) => handle_conn(s, &username, shared).await,
+                    Ok(s) => handle_conn(s, &username, shared, read_only).await,
                     Err(e) => {
                         eprintln!("IMAP [{peer}] TLS handshake: {e}");
                         return;
                     }
                 },
-                None => handle_conn(tcp, &username, shared).await,
+                None => handle_conn(tcp, &username, shared, read_only).await,
             };
             match res {
                 Ok(()) => eprintln!("IMAP [{peer}] connection closed by client"),
@@ -84,7 +102,7 @@ async fn accept_loop(
 }
 
 /// Returns the one shared authenticated session, opening it on the first successful login.
-/// The bridge password is validated on every call (a cheap decrypt of the stored session)
+/// The Proton account password is validated on every call (a cheap decrypt of the stored session)
 /// so a wrong password is still rejected even when a session is already cached. Holding the
 /// lock across `Session::open` also serializes concurrent first-logins to a single open.
 async fn get_or_open_session(
@@ -180,6 +198,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 break;
             }
             if b != b'\r' {
+                if buf.len() >= 64 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "protocol line exceeds 64 KiB safety limit",
+                    ));
+                }
                 buf.push(b);
             }
         }
@@ -230,6 +254,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
     stream: S,
     username: &str,
     shared: SharedSession,
+    read_only: bool,
 ) -> anyhow::Result<()> {
     let (r, w) = split(stream);
     let mut c = Conn {
@@ -244,8 +269,10 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let mut selected_label: Option<String> = None;
     let mut uidmap = UidStore::load();
 
-    while let Some(line) = c.read_line().await? {
-        let (tag, rest) = split_tag(&line);
+    while let Some(raw_line) = c.read_line().await? {
+        // IMAP LOGIN carries the Proton account password in this command line.
+        let line = Zeroizing::new(raw_line);
+        let (tag, rest) = split_tag(line.as_str());
         if tag.is_empty() {
             continue;
         }
@@ -263,23 +290,23 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
         if eff_cmd == "LOGIN" {
             eprintln!("IMAP <- {tag} LOGIN <redacted>");
         } else {
-            eprintln!("IMAP <- {line}");
+            eprintln!("IMAP <- {}", line.as_str());
         }
 
         match eff_cmd.as_str() {
             "CAPABILITY" => {
-                c.send("* CAPABILITY IMAP4rev1 IDLE UIDPLUS LITERAL+ SPECIAL-USE LIST-EXTENDED\r\n").await?;
-                c.send(&format!("{tag} OK CAPABILITY completed\r\n")).await?;
+                c.send(
+                    "* CAPABILITY IMAP4rev1 IDLE UIDPLUS LITERAL+ SPECIAL-USE LIST-EXTENDED\r\n",
+                )
+                .await?;
+                c.send(&format!("{tag} OK CAPABILITY completed\r\n"))
+                    .await?;
             }
             "LOGIN" => {
-                let (_user, pass) = {
-                    let toks = tokenize(eff_args);
-                    (
-                        toks.first().cloned().unwrap_or_default(),
-                        toks.get(1).cloned().unwrap_or_default(),
-                    )
-                };
-                match get_or_open_session(&shared, username, &pass).await {
+                let toks = Zeroizing::new(tokenize(eff_args));
+                let _user = toks.first().cloned().unwrap_or_default();
+                let pass = Zeroizing::new(toks.get(1).cloned().unwrap_or_default());
+                match get_or_open_session(&shared, username, pass.as_str()).await {
                     Ok(s) => {
                         folders = build_folders(&s).await;
                         session = Some(s);
@@ -287,7 +314,8 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     }
                     Err(e) => {
                         eprintln!("IMAP login error: {e}");
-                        c.send(&format!("{tag} NO [AUTHENTICATIONFAILED] {e}\r\n")).await?;
+                        c.send(&format!("{tag} NO [AUTHENTICATIONFAILED] {e}\r\n"))
+                            .await?;
                     }
                 }
             }
@@ -306,11 +334,8 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     } else {
                         format!("\\HasNoChildren {}", f.attr)
                     };
-                    c.send(&format!(
-                        "* {eff_cmd} ({attrs}) \"/\" \"{}\"\r\n",
-                        f.name
-                    ))
-                    .await?;
+                    c.send(&format!("* {eff_cmd} ({attrs}) \"/\" \"{}\"\r\n", f.name))
+                        .await?;
                 }
                 c.send(&format!("{tag} OK {eff_cmd} completed\r\n")).await?;
             }
@@ -339,14 +364,34 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                         let unseen = mailbox.iter().filter(|m| m.meta.unread != 0).count();
                         c.send(&format!("* {n} EXISTS\r\n")).await?;
                         c.send("* 0 RECENT\r\n").await?;
-                        c.send("* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)\r\n").await?;
-                        c.send("* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] limited\r\n").await?;
-                        c.send(&format!("* OK [UIDVALIDITY {uidvalidity}] uids\r\n")).await?;
-                        c.send(&format!("* OK [UIDNEXT {uidnext}] next\r\n")).await?;
-                        c.send(&format!("* OK [UNSEEN {}] first unseen\r\n", unseen)).await?;
-                        let access = if eff_cmd == "EXAMINE" { "READ-ONLY" } else { "READ-WRITE" };
-                        c.send(&format!("{tag} OK [{access}] {eff_cmd} completed\r\n")).await?;
-                        eprintln!("IMAP -> {} SELECT OK: {n} EXISTS (unseen {unseen}, uidnext {uidnext})", folder.name);
+                        c.send("* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)\r\n")
+                            .await?;
+                        if read_only {
+                            c.send("* OK [PERMANENTFLAGS ()] mailbox is read-only\r\n")
+                                .await?;
+                        } else {
+                            c.send(
+                                "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] limited\r\n",
+                            )
+                            .await?;
+                        }
+                        c.send(&format!("* OK [UIDVALIDITY {uidvalidity}] uids\r\n"))
+                            .await?;
+                        c.send(&format!("* OK [UIDNEXT {uidnext}] next\r\n"))
+                            .await?;
+                        c.send(&format!("* OK [UNSEEN {}] first unseen\r\n", unseen))
+                            .await?;
+                        let access = if read_only || eff_cmd == "EXAMINE" {
+                            "READ-ONLY"
+                        } else {
+                            "READ-WRITE"
+                        };
+                        c.send(&format!("{tag} OK [{access}] {eff_cmd} completed\r\n"))
+                            .await?;
+                        eprintln!(
+                            "IMAP -> {} SELECT OK: {n} EXISTS (unseen {unseen}, uidnext {uidnext})",
+                            folder.name
+                        );
                     }
                     Err(e) => {
                         c.send(&format!("{tag} NO {e}\r\n")).await?;
@@ -398,11 +443,25 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     c.send(&format!("{tag} NO not authenticated\r\n")).await?;
                     continue;
                 }
-                let n = handle_fetch(&mut c, session.as_ref().unwrap(), &mailbox, eff_args, is_uid).await?;
+                let n = handle_fetch(
+                    &mut c,
+                    session.as_ref().unwrap(),
+                    &mailbox,
+                    eff_args,
+                    is_uid,
+                )
+                .await?;
                 c.send(&format!("{tag} OK FETCH completed\r\n")).await?;
                 eprintln!("IMAP -> FETCH OK: {n} messages returned");
             }
             "STORE" => {
+                if read_only {
+                    c.send(&format!(
+                        "{tag} NO [READ-ONLY] mailbox mutations are disabled\r\n"
+                    ))
+                    .await?;
+                    continue;
+                }
                 if let (Some(s), Some(label)) = (session.as_ref(), selected_label.as_ref()) {
                     handle_store(&mut c, s, &mut mailbox, label, eff_args, is_uid).await?;
                 }
@@ -545,28 +604,32 @@ async fn handle_fetch<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let count = targets.len();
     for (seq, m) in targets {
         let msg = &m.meta;
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts: Vec<Zeroizing<String>> = Vec::new();
 
         if is_uid || items_up.contains("UID") {
-            parts.push(format!("UID {}", m.uid));
+            parts.push(Zeroizing::new(format!("UID {}", m.uid)));
         }
         if items_up.contains("FLAGS") {
-            parts.push(format!("FLAGS ({})", flags_str(msg)));
+            parts.push(Zeroizing::new(format!("FLAGS ({})", flags_str(msg))));
         }
         if items_up.contains("RFC822.SIZE") {
-            parts.push(format!("RFC822.SIZE {}", msg.size.max(0)));
+            parts.push(Zeroizing::new(format!("RFC822.SIZE {}", msg.size.max(0))));
         }
         if items_up.contains("INTERNALDATE") {
-            parts.push(format!("INTERNALDATE \"{}\"", rfc2822_date(msg.time)));
+            parts.push(Zeroizing::new(format!(
+                "INTERNALDATE \"{}\"",
+                rfc2822_date(msg.time)
+            )));
         }
         if items_up.contains("ENVELOPE") {
-            parts.push(format!("ENVELOPE {}", envelope(msg)));
+            parts.push(Zeroizing::new(format!("ENVELOPE {}", envelope(msg))));
         }
         if items_up.contains("BODYSTRUCTURE") {
-            parts.push("BODYSTRUCTURE (\"text\" \"html\" (\"charset\" \"utf-8\") NIL NIL \"quoted-printable\" 0 0)".to_string());
+            parts.push(Zeroizing::new("BODYSTRUCTURE (\"text\" \"html\" (\"charset\" \"utf-8\") NIL NIL \"quoted-printable\" 0 0)".to_string()));
         }
 
-        let wants_body = (items_up.contains("RFC822") && !items_up.contains("RFC822.SIZE")
+        let wants_body = (items_up.contains("RFC822")
+            && !items_up.contains("RFC822.SIZE")
             && !items_up.contains("RFC822.HEADER"))
             || items_up.contains("BODY[]")
             || items_up.contains("BODY.PEEK[]");
@@ -581,18 +644,34 @@ async fn handle_fetch<S: AsyncRead + AsyncWrite + Unpin + Send>(
             } else {
                 "BODY[]"
             };
-            parts.push(format!("{section} {{{}}}\r\n{raw}", raw.len()));
+            parts.push(Zeroizing::new(format!(
+                "{section} {{{}}}\r\n{}",
+                raw.len(),
+                raw.as_str()
+            )));
         } else if wants_header {
-            let hdr = header_block(session, msg).await;
+            let hdr = Zeroizing::new(header_block(session, msg).await);
             let section = if items_up.contains("RFC822.HEADER") {
                 "RFC822.HEADER"
             } else {
                 "BODY[HEADER]"
             };
-            parts.push(format!("{section} {{{}}}\r\n{hdr}", hdr.len()));
+            parts.push(Zeroizing::new(format!(
+                "{section} {{{}}}\r\n{}",
+                hdr.len(),
+                hdr.as_str()
+            )));
         }
 
-        c.send(&format!("* {seq} FETCH ({})\r\n", parts.join(" "))).await?;
+        let joined = Zeroizing::new(
+            parts
+                .iter()
+                .map(|part| part.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        let response = Zeroizing::new(format!("* {seq} FETCH ({})\r\n", joined.as_str()));
+        c.send(response.as_str()).await?;
     }
     Ok(count)
 }
@@ -622,7 +701,11 @@ async fn handle_store<S: AsyncRead + AsyncWrite + Unpin + Send>(
             let (lo, hi) = if let Some((a, b)) = part.split_once(':') {
                 let hidef = if is_uid { max_uid } else { max_seq as u32 };
                 let lo = a.parse::<u32>().unwrap_or(1);
-                let hi = if b == "*" { hidef } else { b.parse().unwrap_or(hidef) };
+                let hi = if b == "*" {
+                    hidef
+                } else {
+                    b.parse().unwrap_or(hidef)
+                };
                 (lo.min(hi), lo.max(hi))
             } else if part == "*" {
                 let v = if is_uid { max_uid } else { max_seq as u32 };
@@ -642,7 +725,10 @@ async fn handle_store<S: AsyncRead + AsyncWrite + Unpin + Send>(
     };
 
     if touches_seen && (add || remove) {
-        let ids: Vec<String> = targets.iter().map(|&i| mailbox[i].meta.id.clone()).collect();
+        let ids: Vec<String> = targets
+            .iter()
+            .map(|&i| mailbox[i].meta.id.clone())
+            .collect();
         let res = if add {
             session.client.mark_read(&ids).await
         } else {
@@ -695,24 +781,27 @@ async fn fetch_full(session: &Session, id: &str) -> Option<Message> {
     None
 }
 
-async fn build_rfc822(session: &Session, meta: &Message) -> String {
+async fn build_rfc822(session: &Session, meta: &Message) -> Zeroizing<String> {
     let full = match fetch_full(session, &meta.id).await {
         Some(m) => m,
-        None => return synth_headers(meta) + "\r\n\r\n(message unavailable)",
+        None => {
+            return Zeroizing::new(synth_headers(meta) + "\r\n\r\n(message unavailable)");
+        }
     };
-    let body = if full.is_encrypted == 0 {
+    let body = Zeroizing::new(if full.is_encrypted == 0 {
         full.body.clone()
     } else {
         session
             .keyring
             .decrypt_body(&full.body)
             .unwrap_or_else(|_| "(could not decrypt)".to_string())
-    };
-    if !full.header.trim().is_empty() {
-        format!("{}\r\n\r\n{}", full.header.trim_end(), body)
+    });
+    let raw = if !full.header.trim().is_empty() {
+        format!("{}\r\n\r\n{}", full.header.trim_end(), body.as_str())
     } else {
-        format!("{}\r\n\r\n{}", synth_headers(&full), body)
-    }
+        format!("{}\r\n\r\n{}", synth_headers(&full), body.as_str())
+    };
+    Zeroizing::new(raw)
 }
 
 async fn header_block(session: &Session, meta: &Message) -> String {
@@ -792,7 +881,9 @@ fn split_cmd(rest: &str) -> (&str, &str) {
 }
 fn split_once_ws(s: &str) -> (&str, &str) {
     let s = s.trim();
-    s.split_once(' ').map(|(a, b)| (a.trim(), b.trim())).unwrap_or((s, ""))
+    s.split_once(' ')
+        .map(|(a, b)| (a.trim(), b.trim()))
+        .unwrap_or((s, ""))
 }
 
 fn tokenize(s: &str) -> Vec<String> {
@@ -855,4 +946,55 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+
+    #[tokio::test]
+    async fn read_only_listener_rejects_store_without_opening_a_session() {
+        let (client, server) = duplex(4096);
+        let shared = Arc::new(SharedState {
+            session: tokio::sync::Mutex::new(None),
+            folder_locks: std::sync::Mutex::new(HashMap::new()),
+        });
+        let task = tokio::spawn(handle_conn(server, "test-user", shared, true));
+        let mut client = BufReader::new(client);
+        let mut line = String::new();
+
+        client.read_line(&mut line).await.expect("read greeting");
+        assert!(line.contains("IMAP4rev1 ready"));
+        client
+            .get_mut()
+            .write_all(b"A1 STORE 1 +FLAGS (\\Seen)\r\n")
+            .await
+            .expect("send STORE");
+        line.clear();
+        client
+            .read_line(&mut line)
+            .await
+            .expect("read STORE response");
+        assert!(
+            line.contains("NO [READ-ONLY]"),
+            "unexpected response: {line}"
+        );
+
+        client
+            .get_mut()
+            .write_all(b"A2 LOGOUT\r\n")
+            .await
+            .expect("send LOGOUT");
+        line.clear();
+        client.read_line(&mut line).await.expect("read BYE");
+        line.clear();
+        client
+            .read_line(&mut line)
+            .await
+            .expect("read LOGOUT completion");
+        task.await
+            .expect("listener task")
+            .expect("clean listener exit");
+    }
 }

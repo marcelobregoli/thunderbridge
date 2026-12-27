@@ -1,54 +1,43 @@
 #!/usr/bin/env bash
 #
-# thunderbridge çalıştırma scripti.
+# Usage:
+#   ./run.sh auth <proton-username>    # first login / re-authentication
+#   ./run.sh <proton-username>         # start TLS IMAP+SMTP servers
 #
-# Kullanım:
-#   ./run.sh auth <proton-kullanıcı-adı>    # ilk kurulum / yeniden giriş (bir kez)
-#   ./run.sh <proton-kullanıcı-adı>         # IMAP+SMTP sunucusunu TLS ile başlat
-#
-# İlk giriş sırasında Proton "human verification" (CAPTCHA) isteyebilir; tarayıcıda
-# verify.proton.me açılır. Ya userscript'i (tools/proton-hv-capture.user.js) kur, ya da
-# aşağıdaki konsol JS'ini kullan; token'ı otomatik gönderemezse çözülen token'ı
-# terminaldeki "> " istemine yapıştır.
+# Authentication may open Proton's CAPTCHA page. The reviewed userscript
+# forwards the token only to the nonce-protected local callback.
 
 set -euo pipefail
-
-# Script nerede olursa olsun proje köküne geç.
 cd "$(dirname "$0")"
 
-BIN=./target/release/thunderbridge
+BIN="$HOME/.local/bin/thunderbridge"
+if [[ ! -x "$BIN" ]]; then
+  ./build.sh
+fi
 
-echo "[thunderbridge] release derleniyor..."
-cargo build --release
-
-# --- auth modu: ./run.sh auth <kullanıcı> ---
 if [[ "${1:-}" == "auth" ]]; then
   USER="${2:-}"
   if [[ -z "$USER" ]]; then
-    echo "kullanım: ./run.sh auth <proton-kullanıcı-adı>" >&2
+    echo "Usage: ./run.sh auth <proton-username>" >&2
     exit 1
   fi
-  echo "[thunderbridge] giriş yapılıyor: $USER"
-  exec "$BIN" auth "$USER"
+  exec ./auth-local.sh "$USER"
 fi
 
-# --- serve modu: ./run.sh <kullanıcı> ---
 USER="${1:-}"
 if [[ -z "$USER" ]]; then
-  echo "kullanım:" >&2
-  echo "  ./run.sh auth <proton-kullanıcı-adı>   # ilk kez / yeniden giriş" >&2
-  echo "  ./run.sh <proton-kullanıcı-adı>        # sunucuyu TLS ile başlat" >&2
+  echo "Usage:" >&2
+  echo "  ./run.sh auth <proton-username>    # first login / re-authentication" >&2
+  echo "  ./run.sh <proton-username>         # serve over TLS" >&2
   exit 1
 fi
 
-cat <<EOF
-[thunderbridge] TLS ile başlatılıyor. Thunderbird ayarları:
-  IMAP  (STARTTLS yok, düz):  127.0.0.1:1143
-  IMAPS (SSL/TLS):            127.0.0.1:1993
-  SMTP  (düz):                127.0.0.1:1025
-  SMTPS (SSL/TLS):            127.0.0.1:1465
-  Parola: 'auth' çıktısındaki BRIDGE PASSWORD (Proton parolan değil).
-Durdurmak için Ctrl+C.
-EOF
+cat <<EOF2
+[thunderbridge] Starting TLS-only local servers:
+  IMAP: 127.0.0.1:1993 (SSL/TLS)
+  SMTP: 127.0.0.1:1465 (SSL/TLS)
+  Password: your Proton account sign-in password.
+Stop with Ctrl+C.
+EOF2
 
 exec "$BIN" serve "$USER" --tls
